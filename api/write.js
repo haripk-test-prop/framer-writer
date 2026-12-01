@@ -82,13 +82,17 @@ export default async function handler(req, res) {
 
     const existing = (await pages.getItems()).find(it => it.slug === slug)
     if (existing) {
-      // Update in place; keep its current draft/live status.
-      await pages.addItems([{ id: existing.id, slug, fieldData }])
+      // Update in place; keep its current draft/live status (addItems resets it otherwise).
+      await pages.addItems([{ id: existing.id, slug, fieldData, draft: Boolean(existing.draft) }])
     } else {
       // New pages start as drafts so someone reviews them before they go live.
       await pages.addItems([{ slug, fieldData, draft: Boolean(draft) }])
     }
-    const saved = (await pages.getItems()).find(it => it.slug === slug)
+    let saved = (await pages.getItems()).find(it => it.slug === slug)
+    // Some API versions ignore `draft` on create: set it explicitly afterwards.
+    if (!existing && draft && saved && !saved.draft) {
+      saved = (await saved.setAttributes({ draft: true })) || saved
+    }
 
     const site = (process.env.SITE_URL || "").replace(/\/$/, "")
     return res.status(200).json({
