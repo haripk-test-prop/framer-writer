@@ -1,7 +1,8 @@
 // Framer writer: receives one prospect page from n8n and upserts it into the
 // Framer CMS "Prospect Pages" collection via the Framer Server API.
 //
-// POST /api/write   body: { slug, fields: { "<Field name>": "text", ... }, proofRefs: { "Match 1 proof": "pricing", ... }, draft? }
+// POST /api/write   body: { slug, fields: { "<Field name>": "text", ... }, proofRefs: { "Match 1 proof": "pricing", ... }, draft?, publish? }
+//                   publish: true publishes the site and deploys it to the custom domain after saving the page
 // GET  /api/write   health check: connects to Framer and lists the collections it can see
 //
 // Env vars (set in Vercel → Project → Settings → Environment Variables):
@@ -50,7 +51,9 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, collections: collections.map(c => c.name) })
     }
 
-    const { slug, fields = {}, proofRefs = {}, draft = true } = readBody(req)
+    const body = readBody(req)
+    const { slug, fields = {}, proofRefs = {}, draft = true, publish = false } = body
+    const draftGiven = Object.prototype.hasOwnProperty.call(body, "draft")
     if (!slug) return res.status(400).json({ error: "slug is required" })
 
     const pages = collections.find(c => c.name === PAGES)
@@ -82,8 +85,9 @@ export default async function handler(req, res) {
 
     const existing = (await pages.getItems()).find(it => it.slug === slug)
     if (existing) {
-      // Update in place; keep its current draft/live status (addItems resets it otherwise).
-      await pages.addItems([{ id: existing.id, slug, fieldData, draft: Boolean(existing.draft) }])
+      // Update in place. Use the requested draft status if one was sent, otherwise keep the current one
+      // (addItems would reset it).
+      await pages.addItems([{ id: existing.id, slug, fieldData, draft: draftGiven ? Boolean(draft) : Boolean(existing.draft) }])
     } else {
       // New pages start as drafts so someone reviews them before they go live.
       await pages.addItems([{ slug, fieldData, draft: Boolean(draft) }])
@@ -94,12 +98,32 @@ export default async function handler(req, res) {
       saved = (await saved.setAttributes({ draft: true })) || saved
     }
 
+    // Optionally publish the whole site and deploy it to the custom domain.
+    let published = false, publishError = null, hostnames = []
+    if (publish && !(saved?.draft)) {
+      if (process.env.FRAMER_BRANCH_ID) {
+        publishError = "Not published: the writer is set to a test branch (FRAMER_BRANCH_ID). Remove it after merging to main."
+      } else {
+        try {
+          const result = await framer.publish()
+          const deployed = await framer.deploy(result.deployment.id)
+          hostnames = (deployed || []).map(h => h.hostname || h.name || String(h))
+          published = true
+        } catch (e) {
+          publishError = "Saved, but publishing failed: " + (e?.message || String(e))
+        }
+      }
+    }
+
     const site = (process.env.SITE_URL || "").replace(/\/$/, "")
     return res.status(200).json({
       status: existing ? "updated" : "created",
       itemId: saved?.id ?? null,
       slug,
       draft: saved?.draft ?? Boolean(draft),
+      published,
+      publishError,
+      hostnames,
       pageUrl: site ? `${site}/for/${slug}` : `/for/${slug}`,
       branch: process.env.FRAMER_BRANCH_ID || "main",
     })
