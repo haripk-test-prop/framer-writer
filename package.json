@@ -1,0 +1,9 @@
+{
+  "name": "framer-writer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Writes prospect pages from n8n into the Framer CMS via the Framer Server API",
+  "engines": { "node": "22.x" },
+  "dependencies": { "framer-api": "^5.1.0" }
+}
