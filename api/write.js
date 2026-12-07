@@ -1,10 +1,12 @@
 // Framer writer: receives one prospect page from n8n and upserts it into the
 // Framer CMS "Prospect Pages" collection via the Framer Server API.
 //
-// POST /api/write   body: { slug, fields: { "<Field name>": "text", ... }, proofRefs: { "Match 1 proof": "pricing", ... }, locale?, draft?, publish? }
-//                   locale: "en" (default) writes the base (English) values. Any other locale code set up in Framer
-//                   (e.g. "nl") writes the text as that locale's translation and keeps the English values as they are.
-//                   A page that only exists in Dutch gets the Dutch text as its base values too, so nothing is empty.
+// POST /api/write   body: { slug, fields: { "<Field name>": "text", ... }, proofRefs: { "Match 1 proof": "pricing", ... },
+//                           translations?: { nl: { "<Field name>": "Dutch text", ... } }, locale?, draft?, publish? }
+//                   fields are the base (English) values. translations adds the same fields in other locales set up in
+//                   Framer (e.g. "nl"), all saved and published in one go.
+//                   locale: "nl" instead treats `fields` as Dutch only and keeps the English values as they are.
+//                   A field with no English value gets the translated text as its base too, so nothing shows up empty.
 //                   publish: true publishes the site and deploys it to the custom domain after saving the page
 // GET  /api/write   health check: connects to Framer and lists the collections it can see
 //
@@ -72,32 +74,43 @@ export default async function handler(req, res) {
     const byName = Object.fromEntries((await pages.getFields()).map(f => [f.name, f]))
     const proofBySlug = Object.fromEntries((await proofs.getItems()).map(it => [it.slug, it.id]))
 
-    // Which locale to write. The base locale ("en") writes plain values; a target locale writes translations.
+    // Base (English) texts and translations per locale.
     const defaultLocale = await framer.getDefaultLocale()
     const locales = await framer.getLocales()
-    const isBase = !localeCode || localeCode === String(defaultLocale?.code || "en").toLowerCase()
-    const target = isBase ? null : locales.find(l => String(l.code).toLowerCase() === localeCode)
-      || locales.find(l => String(l.code).toLowerCase().split("-")[0] === localeCode.split("-")[0])
-    if (!isBase && !target) {
-      return res.status(400).json({ error: `Locale "${localeCode}" is not set up in Framer. Available: ${[defaultLocale?.code, ...locales.map(l => l.code)].filter(Boolean).join(", ")}` })
+    const baseCode = String(defaultLocale?.code || "en").toLowerCase()
+    const findLocale = code => locales.find(l => String(l.code).toLowerCase() === code)
+      || locales.find(l => String(l.code).toLowerCase().split("-")[0] === code.split("-")[0])
+    const isBase = !localeCode || localeCode === baseCode
+    const baseTexts = isBase ? fields : {}
+    const translationsByCode = { ...(body.translations || {}) }
+    if (!isBase) translationsByCode[localeCode] = fields
+    const targets = []
+    for (const [code, texts] of Object.entries(translationsByCode)) {
+      if (!texts || typeof texts !== "object" || !Object.keys(texts).length) continue
+      const loc = findLocale(String(code).toLowerCase())
+      if (!loc) return res.status(400).json({ error: `Locale "${code}" is not set up in Framer. Available: ${[defaultLocale?.code, ...locales.map(l => l.code)].filter(Boolean).join(", ")}` })
+      targets.push({ loc, texts })
     }
 
     const existing = (await pages.getItems()).find(it => it.slug === slug)
 
     const fieldData = {}
     const missing = []
-    for (const [name, value] of Object.entries(fields)) {
+    const names = new Set([...Object.keys(baseTexts), ...targets.flatMap(t => Object.keys(t.texts))])
+    for (const name of names) {
       const field = byName[name]
       if (!field) { missing.push(name); continue }
-      const text = value == null ? "" : String(value)
-      if (isBase) {
-        fieldData[field.id] = { type: "string", value: text }
-      } else {
-        // Keep the current English value; a page that is new (or had no English text) gets the translated text as its base too.
+      const str = v => (v == null ? "" : String(v))
+      const valueByLocale = {}
+      for (const t of targets) if (name in t.texts) valueByLocale[t.loc.id] = { action: "set", value: str(t.texts[name]) }
+      let base
+      if (name in baseTexts) base = str(baseTexts[name])
+      else {
+        // Keep the current English value; if there is none, use the translation so the base is not empty.
         const current = existing?.fieldData?.[field.id]?.value
-        const base = typeof current === "string" && current !== "" ? current : text
-        fieldData[field.id] = { type: "string", value: base, valueByLocale: { [target.id]: { action: "set", value: text } } }
+        base = typeof current === "string" && current !== "" ? current : str(targets.find(t => name in t.texts)?.texts[name])
       }
+      fieldData[field.id] = Object.keys(valueByLocale).length ? { type: "string", value: base, valueByLocale } : { type: "string", value: base }
     }
     for (const [name, key] of Object.entries(proofRefs)) {
       const field = byName[name]
@@ -147,8 +160,8 @@ export default async function handler(req, res) {
       published,
       publishError,
       hostnames,
-      locale: isBase ? (defaultLocale?.code || "en") : target.code,
-      pageUrl: `${site}${isBase ? "" : "/" + (target.slug || target.code)}/for/${slug}`,
+      pageUrl: `${site}/for/${slug}`,
+      pageUrls: Object.fromEntries([[baseCode, `${site}/for/${slug}`], ...targets.map(t => [String(t.loc.code), `${site}/${t.loc.slug || t.loc.code}/for/${slug}`])]),
       branch: process.env.FRAMER_BRANCH_ID || "main",
     })
   } catch (err) {
